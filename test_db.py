@@ -16,6 +16,7 @@ from aiogram.types import CallbackQuery, Chat, Message, Update, User, WidgetQuer
 
 MON = date(2026, 11, 23)  # a Monday
 TUE = date(2026, 11, 24)
+WED = date(2026, 11, 25)
 OWNER = User(id=42, is_bot=False, first_name="Owner")
 FRIEND = User(id=77, is_bot=False, first_name="Friend")
 STRANGER = User(id=99, is_bot=False, first_name="Stranger")
@@ -66,6 +67,29 @@ class DbTest(unittest.TestCase):
         self.assertEqual(db.today_habits(self.conn, FRIEND.id, MON), [])
         self.assertFalse(db.archive_goal(self.conn, FRIEND.id, self.goal))
 
+    def test_todo_until_tomorrow_and_overdue(self):
+        tid = db.add_todo(self.conn, OWNER.id, "Отправить отчёт", MON)
+        # Hidden before creation
+        self.assertEqual(db.today_todos(self.conn, OWNER.id, date(2026, 11, 22)), [])
+        # Visible on creation day (due tomorrow = TUE), due day (TUE), and after due day (WED, overdue)
+        self.assertEqual(db.today_todos(self.conn, OWNER.id, MON), [(tid, "Отправить отчёт", TUE, False)])
+        self.assertEqual(db.today_todos(self.conn, OWNER.id, TUE), [(tid, "Отправить отчёт", TUE, False)])
+        self.assertEqual(db.today_todos(self.conn, OWNER.id, WED), [(tid, "Отправить отчёт", TUE, False)])
+        # User isolation
+        self.assertEqual(db.today_todos(self.conn, FRIEND.id, MON), [])
+        self.assertFalse(db.archive_todo(self.conn, FRIEND.id, tid))
+        # Completing on WED keeps it visible as done on WED (and uncheckable), then hides on THU
+        self.assertTrue(db.toggle_todo(self.conn, tid, WED))
+        self.assertEqual(db.today_todos(self.conn, OWNER.id, WED), [(tid, "Отправить отчёт", TUE, True)])
+        self.assertEqual(db.todos(self.conn, OWNER.id), [])
+        self.assertEqual(db.today_todos(self.conn, OWNER.id, date(2026, 11, 26)), [])
+        # Unchecking restores pending state; manual archive hides immediately
+        self.assertFalse(db.toggle_todo(self.conn, tid, WED))
+        self.assertEqual(len(db.todos(self.conn, OWNER.id)), 1)
+        self.assertTrue(db.archive_todo(self.conn, OWNER.id, tid))
+        self.assertEqual(db.today_todos(self.conn, OWNER.id, WED), [])
+        self.assertEqual(db.todos(self.conn, OWNER.id), [])
+
 
 class BotTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -111,6 +135,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
 
         for i in range(12):
             gid = db.add_goal(bot.conn, OWNER.id, f"Очень длинная цель дисциплины номер {i}")
+            db.add_todo(bot.conn, OWNER.id, f"Очень длинная разовая цель до завтра номер {i}", MON)
             for j in range(3):
                 db.add_habit(bot.conn, gid, f"Ежедневная полезная привычка номер {i}-{j}", MON)
         state_bytes = bot.widget_state(OWNER.id, MON).encode("utf-8")
@@ -189,6 +214,41 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.tg.send_message.reset_mock()
         await self.click(f"t:{hid}:{d}", user=OWNER)
         self.tg.send_message.assert_not_awaited()
+
+    async def test_tomorrow_goal_flow_and_archive(self):
+        await self.send("/tomorrow Купить билеты")
+        d = bot.today().isoformat()
+        todos = db.today_todos(bot.conn, OWNER.id, bot.today())
+        self.assertEqual(len(todos), 1)
+        tid = todos[0][0]
+
+        # Friend cannot toggle owner's tomorrow goal
+        self.tg.send_message.reset_mock()
+        await self.click(f"tt:{tid}:{d}", user=FRIEND)
+        self.assertFalse(db.today_todos(bot.conn, OWNER.id, bot.today())[0][3])
+        self.tg.send_message.assert_not_awaited()
+
+        # Owner checks -> friend notified; unchecks -> can archive manually
+        await self.click(f"tt:{tid}:{d}", user=OWNER)
+        self.assertTrue(db.today_todos(bot.conn, OWNER.id, bot.today())[0][3])
+        self.tg.send_message.assert_awaited_once_with(FRIEND.id, "✅ Owner выполнил(а): Купить билеты")
+
+        await self.click(f"tt:{tid}:{d}", user=OWNER)
+        await self.click("nt", user=OWNER)
+        await self.send("Позвонить врачу", user=OWNER)
+        self.assertEqual(len(db.todos(bot.conn, OWNER.id)), 2)
+
+        await self.click(f"as:t:{tid}:{d}", user=OWNER)
+        await self.click(f"ac:t:{tid}:{d}", user=OWNER)
+        self.assertEqual(len(db.todos(bot.conn, OWNER.id)), 1)
+
+        # Widget queries for tomorrow goals (toggle + archive)
+        tid2 = db.todos(bot.conn, OWNER.id)[0]["id"]
+        await self.query(f"tt:{tid2}:{d}", user=OWNER)
+        self.assertTrue(db.today_todos(bot.conn, OWNER.id, bot.today())[0][3])
+        await self.query(f"tt:{tid2}:{d}", user=OWNER)
+        await self.query(f"at:{tid2}", user=OWNER)
+        self.assertEqual(db.todos(bot.conn, OWNER.id), [])
 
     def test_low_battery_alert(self):
         # Alerts once at <=15% unplugged, does not repeat, resets on plug or >=20%

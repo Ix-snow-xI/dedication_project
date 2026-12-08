@@ -29,7 +29,7 @@ button[disabled]{color:var(--h);pointer-events:none}
 .sec,.pager{justify-content:space-between;margin:8px 2px 5px}
 .stitle{font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--h)}
 .mini,.pgb{font-size:11px;font-weight:600;padding:3px 8px;border-radius:6px;background:var(--s);flex-shrink:0}
-.mini{color:var(--b);background:#3390ec24}
+.mini,.chip.on{color:var(--b);background:#3390ec24}
 .item{width:100%;padding:9px 11px;margin-bottom:5px;border-radius:10px;background:var(--s);border:1.5px solid transparent}
 .item.ok{background:#22c55e22;border-color:#22c55e}
 .item.sel{background:#e5393522;border-color:var(--r)}
@@ -41,141 +41,105 @@ button[disabled]{color:var(--h);pointer-events:none}
 .day,.chip{padding:7px 2px;border-radius:8px;font-size:12px;background:var(--s);border:1.5px solid transparent;color:var(--h)}
 .day.on{border-color:var(--b);background:#3390ec29;color:var(--t)}
 .chips{gap:5px;margin-bottom:10px}
-.chip{flex:1}
-.chip.on{color:var(--b);background:#3390ec24}
+.chip,.row .cta{flex:1;margin-top:0}
 .cta{display:block;width:100%;padding:10px;border-radius:10px;font-size:14px;font-weight:700;margin-top:8px}
-.row .cta{margin-top:0;flex:1}
-.cta.alt{background:var(--s);color:var(--t);flex:0 0 84px}
+.row{margin-top:8px}
+.cta.alt{background:var(--s);color:var(--t);flex:0 0 auto;padding:10px 12px}
 .cta.red{background:var(--r);color:#fff}
 .note{text-align:center;margin-top:6px;min-height:15px}
 .note.err{color:var(--r)}
 </style>
-<div class="tabs" id="tabs"></div>
-<div id="root"></div>
-<div class="note" id="note"></div>
+<div class="tabs" id="tabs"></div><div id="root"></div><div class="note" id="note"></div>
 <script>
 const TW=window.TelegramWidget,HF=TW&&TW.HapticFeedback,DAYS=['Пн','Вт','Ср','Чт','Пт','Сб','Вс'],
-TABS=[['today','Сегодня'],['goals','Цели'],['archive','Архив']],PG=5,WAIT='Обновляем...';
-let S={v:'today',d:'',l:'Сегодня',e:0,g:[]},tab='today',page=0,busy='',editId=0,mask=127,arch='',boot=0;
-const $=(i)=>document.getElementById(i),
+TABS=[['today','Сегодня'],['goals','Цели'],['archive','Архив']],DUE=['до завтра','сегодня','просрочено'],PG=5,WAIT='Обновляем...';
+let S={v:'today',d:'',l:'Сегодня',e:0,g:[],t:[]},tab='today',page=0,busy='',editId=0,mask=127,arch='',boot=0;
+const $=(i)=>document.getElementById(i),jp=(s)=>{try{return typeof s==='string'?JSON.parse(s):s}catch{}},
 el=(t,c,x,...ch)=>{const n=document.createElement(t);if(c)n.className=c;if(x!=null)n.textContent=x;if(ch.length)n.append(...ch);return n},
 bt=(c,x,fn,dis)=>{const b=el('button',c,x);b.disabled=!!busy||!!dis;b.onclick=fn;return b},
+ntBtn=()=>bt('cta alt',busy==='nt'?WAIT:'+ До завтра',()=>req('nt')),
 dTxt=(m)=>m===127?'каждый день':DAYS.filter((_,i)=>m>>i&1).join(' '),
 hap=(t)=>{try{t>1?HF.notificationOccurred(t>2?'error':'success'):t?HF.impactOccurred('light'):HF.selectionChanged()}catch{}},
-msg=(t,e)=>{const n=$('note');n.textContent=t||'';n.className=e?'note err':'note'};
-
+msg=(t,e)=>{const n=$('note');n.textContent=t||'';n.className=e?'note err':'note'},
+bar=(c,p)=>{const t=el('div',c),f=el('div','fill');f.style.width=p+'%';t.append(f);return t};
 function findH(id){for(const g of S.g)for(const h of g[2])if(h[0]===id)return[g,h]}
 function load(raw){
-  let d;try{d=typeof raw==='string'?JSON.parse(raw):raw}catch{}
-  if(!d||!d.g)return;
-  S=d;if(!boot){tab=d.v||'today';boot=1}
-  if(d.e){const f=findH(d.e);if(f){tab='goals';editId=d.e;mask=f[1][2]}}
+const d=jp(raw);if(!d||!d.g)return;
+S=d;if(!boot){tab=d.v||'today';boot=1}
+if(d.e){const f=findH(d.e);if(f){tab='goals';editId=d.e;mask=f[1][2]}}
 }
 function req(cmd,cb){
-  if(!TW)return msg('Открой в Telegram',1);
-  if(busy)return;
-  busy=cmd;msg(WAIT);draw();
-  TW.request(cmd).then((a)=>{
-    busy='';let r;try{r=a&&a.result&&JSON.parse(a.result)}catch{}
-    if(r&&r.err){hap(3);msg(r.err,1)}
-    else{if(r&&r.g)load(r);if(cb)cb();msg(r&&r.msg)}
-    draw();
-  },(e)=>{busy='';hap(3);msg('Ошибка: '+(e&&e.code||'FAILED'),1);draw()});
+if(!TW)return msg('Открой в Telegram',1);
+if(busy)return;
+busy=cmd;msg(WAIT);draw();
+TW.request(cmd).then((a)=>{
+busy='';const r=a&&jp(a.result);
+if(r&&r.err){hap(3);msg(r.err,1)}else{if(r&&r.g)load(r);if(cb)cb();msg(r&&r.msg)}
+draw();
+},(e)=>{busy='';hap(3);msg('Ошибка: '+(e&&e.code||'FAILED'),1);draw()});
 }
 function pager(rows,box){
-  const n=Math.max(1,Math.ceil(rows.length/PG));if(page>=n)page=n-1;
-  box.append(...rows.slice(page*PG,(page+1)*PG));
-  if(n>1)box.append(el('div','pager',null,
-    bt('pgb','←',()=>{page--;hap(0);draw()},!page),
-    el('span',0,(page+1)+' / '+n),
-    bt('pgb','→',()=>{page++;hap(0);draw()},page>=n-1)));
+const n=Math.max(1,Math.ceil(rows.length/PG));if(page>=n)page=n-1;
+box.append(...rows.slice(page*PG,(page+1)*PG));
+if(n>1)box.append(el('div','pager',null,bt('pgb','←',()=>{page--;hap(0);draw()},!page),el('span',0,(page+1)+' / '+n),bt('pgb','→',()=>{page++;hap(0);draw()},page>=n-1)));
 }
-function bar(cls,pct){const t=el('div',cls),f=el('div','fill');f.style.width=pct+'%';t.append(f);return t}
-
 function vToday(box){
-  let tot=0,ok=0;const rows=[];
-  for(const[,gt,hs]of S.g){
-    hs.filter((h)=>h[3]>=0).forEach(([hid,ht,,st,wd,wt],i)=>{
-      tot++;if(st)ok++;
-      const c='t:'+hid+':'+S.d,w=el('div'),
-      b=bt('item'+(st?' ok':''),null,()=>{hap(1);req(c,()=>!st&&hap(2))});
-      b.append(el('span','chk',st?'✓':''),el('div','itxt',null,el('div','iname',ht)),el('span','ibadge',busy===c?'...':(wt?wd+'/'+wt:'')));
-      if(!i)w.append(el('div','sec',null,el('span','stitle','🎯 '+gt)));
-      w.append(b);rows.push(w);
-    });
-  }
-  const all=tot>0&&ok===tot,pct=tot?Math.round(ok*100/tot):0,
-  hero=el('div','hero'+(all?' done':''),null,
-    el('div','hrow',null,
-      el('div','hico',all?'🔥':'⚡'),
-      el('div','hmeta',null,
-        el('div','htitle',all?'Всё сделано!':(tot?'План на '+S.l:'На сегодня пусто')),
-        el('div','hsub',tot?ok+' из '+tot:(S.g.length?'По расписанию задач нет':'Добавь первую цель'))),
-      el('div','hpct',tot?pct+'%':'—')));
-  if(tot)hero.append(bar('track',pct));
-  box.append(hero);
-  if(!rows.length)return box.append(bt('cta',S.g.length?'Открыть цели':'+ Новая цель',
-    ()=>S.g.length?(tab='goals',page=0,hap(0),draw()):req('ng')));
-  pager(rows,box);
+let tot=0,ok=0;const rows=[],add=(c,t,st,bg,hd,cl)=>{
+tot++;if(st)ok++;
+const w=el('div'),b=bt('item'+(st?' ok':cl||''),null,()=>{hap(1);req(c,()=>!st&&hap(2))});
+b.append(el('span','chk',st?'✓':''),el('div','itxt',null,el('div','iname',t)),el('span','ibadge',busy===c?'...':bg));
+if(hd)w.append(el('div','sec',null,el('span','stitle',hd)));
+w.append(b);rows.push(w);
+};
+(S.t||[]).forEach(([id,t,st,u],i)=>add('tt:'+id+':'+S.d,t,st,st?'':DUE[u],!i&&'⏳ До завтра',u>1?' sel':''));
+for(const[,gt,hs]of S.g)hs.filter((h)=>h[3]>=0).forEach(([hid,ht,,st,wd,wt],i)=>add('t:'+hid+':'+S.d,ht,st,wt?wd+'/'+wt:'',!i&&'🎯 '+gt));
+const all=tot>0&&ok===tot,pct=tot?Math.round(ok*100/tot):0,
+hero=el('div','hero'+(all?' done':''),null,el('div','hrow',null,el('div','hico',all?'🔥':'⚡'),
+el('div','hmeta',null,el('div','htitle',all?'Всё сделано!':(tot?'План на '+S.l:'На сегодня пусто')),
+el('div','hsub',tot?ok+' из '+tot:(S.g.length?'По расписанию задач нет':'Добавь первую цель'))),el('div','hpct',tot?pct+'%':'—')));
+if(tot)hero.append(bar('track',pct));
+box.append(hero);
+if(!rows.length)return box.append(el('div','row',null,bt('cta',S.g.length?'Открыть цели':'+ Новая цель',()=>S.g.length?(tab='goals',page=0,hap(0),draw()):req('ng')),ntBtn()));
+pager(rows,box);box.append(ntBtn());
 }
-
 function vGoals(box){
-  const f=editId&&findH(editId);
-  if(f){
-    const[g,h]=f,cmd='d:'+h[0]+':'+mask;
-    return box.append(
-      el('div','hero',null,el('div','htitle','«'+h[1]+'»'),el('div','hsub',g[1]+' • дни недели')),
-      el('div','days',null,...DAYS.map((d,i)=>bt('day'+(mask>>i&1?' on':''),d,()=>{
-        const m=mask^1<<i;if(!m){hap(3);return msg('Нужен хотя бы 1 день',1)}
-        mask=m;msg('');hap(0);draw();
-      }))),
-      el('div','chips',null,...[['Все',127],['Будни',31],['Выходные',96]].map(([l,m])=>
-        bt('chip'+(mask===m?' on':''),l,()=>{mask=m;msg('');hap(0);draw()}))),
-      el('div','row',null,
-        bt('cta alt','Назад',()=>{editId=S.e=0;msg('');draw()}),
-        bt('cta',busy===cmd?WAIT:'Сохранить',()=>req(cmd,()=>{editId=S.e=0;hap(2)}))));
-  }
-  editId=0;
-  if(!S.g.length)box.append(el('div','empty','Целей пока нет'));
-  else{
-    const rows=[];
-    for(const[gid,gt,hs]of S.g){
-      const hd=el('div','sec',null,el('span','stitle','🎯 '+gt),bt('mini','+ Привычка',()=>req('nh:'+gid)));
-      if(!hs.length)rows.push(el('div',0,null,hd,el('div','isub','Нажми «+ Привычка»')));
-      hs.forEach(([hid,ht,m,,wd,wt],i)=>{
-        const pct=wt?Math.floor(wd*100/wt):0,w=el('div'),
-        b=bt('item',null,()=>{editId=hid;mask=m;msg('');hap(0);draw()});
-        b.append(el('div','itxt',null,el('div','iname',ht),el('div','isub',dTxt(m)),bar('gbar',pct)),
-          el('span','ibadge',wt?wd+'/'+wt+' • '+pct+'%':'—'));
-        if(!i)w.append(hd);
-        w.append(b);rows.push(w);
-      });
-    }
-    pager(rows,box);
-  }
-  box.append(bt('cta',busy==='ng'?WAIT:'+ Новая цель',()=>req('ng')));
+const f=editId&&findH(editId);
+if(f){
+const[g,h]=f,cmd='d:'+h[0]+':'+mask;
+return box.append(el('div','hero',null,el('div','htitle','«'+h[1]+'»'),el('div','hsub',g[1]+' • дни недели')),
+el('div','days',null,...DAYS.map((d,i)=>bt('day'+(mask>>i&1?' on':''),d,()=>{const m=mask^1<<i;if(!m){hap(3);return msg('Нужен хотя бы 1 день',1)}mask=m;msg('');hap(0);draw()}))),
+el('div','chips',null,...[['Все',127],['Будни',31],['Выходные',96]].map(([l,m])=>bt('chip'+(mask===m?' on':''),l,()=>{mask=m;msg('');hap(0);draw()}))),
+el('div','row',null,bt('cta alt','Назад',()=>{editId=S.e=0;msg('');draw()}),bt('cta',busy===cmd?WAIT:'Сохранить',()=>req(cmd,()=>{editId=S.e=0;hap(2)}))));
 }
-
+editId=0;
+if(!S.g.length)box.append(el('div','empty','Целей пока нет'));
+else{
+const rows=[];
+for(const[gid,gt,hs]of S.g){
+const hd=el('div','sec',null,el('span','stitle','🎯 '+gt),bt('mini','+ Привычка',()=>req('nh:'+gid)));
+if(!hs.length)rows.push(el('div',0,null,hd,el('div','isub','Нажми «+ Привычка»')));
+hs.forEach(([hid,ht,m,,wd,wt],i)=>{
+const pct=wt?Math.floor(wd*100/wt):0,w=el('div'),b=bt('item',null,()=>{editId=hid;mask=m;msg('');hap(0);draw()});
+b.append(el('div','itxt',null,el('div','iname',ht),el('div','isub',dTxt(m)),bar('gbar',pct)),el('span','ibadge',wt?wd+'/'+wt+' • '+pct+'%':'—'));
+if(!i)w.append(hd);
+w.append(b);rows.push(w);
+});
+}
+pager(rows,box);
+}
+box.append(el('div','row',null,bt('cta',busy==='ng'?WAIT:'+ Новая цель',()=>req('ng')),ntBtn()));
+}
 function vArch(box){
-  const rows=[],mk=(k,t,s)=>{
-    const b=bt('item'+(arch===k?' sel':''),null,()=>{arch=arch===k?'':k;hap(0);draw()});
-    b.append(el('div','itxt',null,el('div','iname',t),el('div','isub',s)));rows.push(b);
-  };
-  for(const[gid,gt,hs]of S.g){
-    mk('ag:'+gid,'🎯 '+gt,'Со всеми привычками');
-    for(const[hid,ht]of hs)mk('ah:'+hid,'• '+ht,gt);
-  }
-  if(!rows.length)return box.append(el('div','empty','Архивировать нечего'));
-  pager(rows,box);
-  box.append(bt('cta'+(arch?' red':''),!arch?'Выбери элемент':(busy===arch?WAIT:'Убрать в архив'),
-    ()=>req(arch,()=>{arch='';hap(2)}),!arch));
+const rows=[],mk=(k,t,s)=>{const b=bt('item'+(arch===k?' sel':''),null,()=>{arch=arch===k?'':k;hap(0);draw()});b.append(el('div','itxt',null,el('div','iname',t),el('div','isub',s)));rows.push(b)};
+for(const[id,t,st,u]of S.t||[])if(!st)mk('at:'+id,'⏳ '+t,DUE[u]);
+for(const[gid,gt,hs]of S.g){mk('ag:'+gid,'🎯 '+gt,'Со всеми привычками');for(const[hid,ht]of hs)mk('ah:'+hid,'• '+ht,gt)}
+if(!rows.length)return box.append(el('div','empty','Архивировать нечего'));
+pager(rows,box);
+box.append(bt('cta'+(arch?' red':''),!arch?'Выбери элемент':(busy===arch?WAIT:'Убрать в архив'),()=>req(arch,()=>{arch='';hap(2)}),!arch));
 }
-
 function draw(){
-  $('tabs').replaceChildren(...TABS.map(([k,l])=>bt('tab'+(tab===k?' on':''),l,()=>{
-    if(tab!==k){tab=k;page=editId=S.e=0;msg('');hap(0);draw()}
-  })));
-  const box=el('div');(tab==='today'?vToday:tab==='goals'?vGoals:vArch)(box);$('root').replaceChildren(box);
+$('tabs').replaceChildren(...TABS.map(([k,l])=>bt('tab'+(tab===k?' on':''),l,()=>{if(tab!==k){tab=k;page=editId=S.e=0;msg('');hap(0);draw()}})));
+const box=el('div');(tab==='today'?vToday:tab==='goals'?vGoals:vArch)(box);$('root').replaceChildren(box);
 }
 load(TW&&TW.chatData);
 if(TW){TW.onEvent('chatDataChanged',()=>{load(TW.chatData);draw()});TW.ready&&TW.ready()}

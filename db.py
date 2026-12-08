@@ -22,6 +22,15 @@ CREATE TABLE IF NOT EXISTS checkin (
     date     TEXT    NOT NULL,
     PRIMARY KEY (habit_id, date)
 );
+CREATE TABLE IF NOT EXISTS todo (
+    id       INTEGER PRIMARY KEY,
+    user_id  INTEGER NOT NULL DEFAULT 0,
+    title    TEXT    NOT NULL,
+    created  TEXT    NOT NULL,
+    due      TEXT    NOT NULL,
+    done     TEXT,
+    archived INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -133,3 +142,54 @@ def week_rate(conn, habit_id, end: date):
         (habit_id, *sched),
     ).fetchone()[0]
     return done, len(sched)
+
+
+def add_todo(conn, user_id, title, created: date):
+    due = created + timedelta(days=1)
+    with conn:
+        return conn.execute(
+            "INSERT INTO todo(user_id, title, created, due) VALUES (?, ?, ?, ?)",
+            (user_id, title, created.isoformat(), due.isoformat()),
+        ).lastrowid
+
+
+def get_todo(conn, todo_id):
+    return conn.execute("SELECT * FROM todo WHERE id = ?", (todo_id,)).fetchone()
+
+
+def todos(conn, user_id):
+    return conn.execute(
+        "SELECT * FROM todo WHERE user_id = ? AND archived = 0 AND done IS NULL ORDER BY id",
+        (user_id,),
+    ).fetchall()
+
+
+def today_todos(conn, user_id, day: date):
+    """[(todo_id, title, due_date, done)] active on `day` (including overdue until done or archived)."""
+    d = day.isoformat()
+    rows = conn.execute(
+        """SELECT id, title, due, done IS NOT NULL AS is_done
+           FROM todo
+           WHERE user_id = ? AND archived = 0 AND created <= ? AND (done IS NULL OR done = ?)
+           ORDER BY id""",
+        (user_id, d, d),
+    ).fetchall()
+    return [(r["id"], r["title"], date.fromisoformat(r["due"]), bool(r["is_done"])) for r in rows]
+
+
+def toggle_todo(conn, todo_id, day: date):
+    """Mark/unmark a 'until tomorrow' goal for `day`. Returns new state."""
+    d = day.isoformat()
+    with conn:
+        if conn.execute("UPDATE todo SET done = NULL WHERE id = ? AND done IS NOT NULL", (todo_id,)).rowcount:
+            return False
+        conn.execute("UPDATE todo SET done = ? WHERE id = ?", (d, todo_id))
+        return True
+
+
+def archive_todo(conn, user_id, todo_id):
+    with conn:
+        return conn.execute(
+            "UPDATE todo SET archived = 1 WHERE id = ? AND user_id = ?",
+            (todo_id, user_id),
+        ).rowcount > 0
