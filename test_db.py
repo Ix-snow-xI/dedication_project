@@ -10,14 +10,15 @@ os.environ.setdefault("DB_PATH", ":memory:")
 
 import bot
 import db
-from aiogram.types import Chat, Message, Update, User, WidgetQuery, WidgetQueryTypeData
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import SendRichMessage, SendWidget
+from aiogram.types import CallbackQuery, Chat, Message, Update, User, WidgetQuery, WidgetQueryTypeData
 
 MON = date(2026, 11, 23)  # a Monday
 TUE = date(2026, 11, 24)
 OWNER = User(id=42, is_bot=False, first_name="Owner")
 FRIEND = User(id=77, is_bot=False, first_name="Friend")
 STRANGER = User(id=99, is_bot=False, first_name="Stranger")
-CHAT = Chat(id=42, type="private")
 
 
 class DbTest(unittest.TestCase):
@@ -69,6 +70,7 @@ class DbTest(unittest.TestCase):
 class BotTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         bot.conn = db.connect(":memory:")
+        bot.UI_MODE = "rich"
         self.tg = AsyncMock()
         self.seq = 0
 
@@ -80,6 +82,13 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         chat = Chat(id=user.id, type="private")
         msg = Message(message_id=self.seq, date=datetime.now(), chat=chat, from_user=user, text=text)
         await bot.dp.feed_update(self.tg, Update(update_id=self.seq, message=msg))
+
+    async def click(self, data, user=OWNER):
+        self.seq += 1
+        chat = Chat(id=user.id, type="private")
+        msg = Message(message_id=self.seq, date=datetime.now(), chat=chat, from_user=user, text="...")
+        cb = CallbackQuery(id=str(self.seq), from_user=user, chat_instance="1", message=msg, data=data)
+        await bot.dp.feed_update(self.tg, Update(update_id=self.seq, callback_query=cb))
 
     async def query(self, data, user=OWNER, message_id=1):
         self.seq += 1
@@ -108,39 +117,59 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(state_bytes), 1024)
 
     async def test_full_flow_and_owner_filter(self):
-        # Stranger is ignored on both messages and widget queries
+        # Stranger is ignored on messages, callback queries, and widget queries
         await self.send("/goal Secret", user=STRANGER)
+        await self.click("ng", user=STRANGER)
         await self.query("ng", user=STRANGER)
         self.assertEqual(db.goals(bot.conn, STRANGER.id), [])
 
-        # Owner creates goal from widget -> habit via widget -> schedule -> checkin -> tabs -> archive
+        # Owner opens RichMessage panel -> creates goal -> habit -> edits schedule -> checks in -> archives
         await self.send("/start")
-        self.tg.send_widget.assert_awaited()
+        self.tg.send_rich_message.assert_awaited()
 
-        await self.query("ng")
+        await self.click("ng")
         await self.send("Спорт")
         goals = db.goals(bot.conn, OWNER.id)
         self.assertEqual(len(goals), 1)
         gid = goals[0]["id"]
 
-        await self.query(f"nh:{gid}")
+        await self.click(f"nh:{gid}")
         await self.send("Бег")
         habits = db.habits(bot.conn, gid)
         self.assertEqual(len(habits), 1)
         hid = habits[0]["id"]
 
-        await self.query(f"d:{hid}:31")
+        d = bot.today().isoformat()
+        await self.click(f"em:{hid}:31:{d}")
+        await self.click(f"ds:{hid}:31:{d}")
         self.assertEqual(db.get_habit(bot.conn, hid)["days"], 31)
 
-        d = bot.today().isoformat()
-        await self.send("/today")
-        await self.query(f"t:{hid}:{d}")
+        await self.click(f"v:today:{d}")
+        await self.click(f"t:{hid}:{d}")
         self.assertEqual(db.week_rate(bot.conn, hid, bot.today())[0], 1)
 
-        await self.send("/goals")
-        await self.send("/archive")
-        await self.query(f"ah:{hid}")
+        await self.click(f"v:archive:{d}")
+        await self.click(f"as:h:{hid}:{d}")
+        await self.click(f"ac:h:{hid}:{d}")
         self.assertEqual(db.habits(bot.conn, gid), [])
+
+    async def test_automatic_fallback_from_widget_to_rich_to_inline(self):
+        bot.UI_MODE = "widget"
+        self.tg.send_widget.side_effect = TelegramBadRequest(
+            method=SendWidget(chat_id=OWNER.id, html="<p>x</p>"),
+            message="Bad Request: INPUT_MEDIA_WIDGET_NOT_ALLOWED",
+        )
+        await self.send("/today")
+        self.assertEqual(bot.UI_MODE, "rich")
+        self.tg.send_rich_message.assert_awaited_once()
+
+        self.tg.send_rich_message.side_effect = TelegramBadRequest(
+            method=SendRichMessage(chat_id=OWNER.id, rich_message=bot.InputRichMessage(html="<p>x</p>")),
+            message="Bad Request: RICH_MESSAGE_NOT_ALLOWED",
+        )
+        await self.send("/today")
+        self.assertEqual(bot.UI_MODE, "inline")
+        self.tg.send_message.assert_awaited_once()
 
     async def test_friend_notified_on_completion_only(self):
         gid = db.add_goal(bot.conn, OWNER.id, "Спорт")
@@ -148,17 +177,17 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         d = bot.today().isoformat()
 
         # Friend cannot toggle owner's habit
-        await self.query(f"t:{hid}:{d}", user=FRIEND)
+        await self.click(f"t:{hid}:{d}", user=FRIEND)
         self.assertEqual(db.week_rate(bot.conn, hid, bot.today())[0], 0)
         self.tg.send_message.assert_not_awaited()
 
         # Owner completes habit -> friend gets notified
-        await self.query(f"t:{hid}:{d}", user=OWNER)
+        await self.click(f"t:{hid}:{d}", user=OWNER)
         self.tg.send_message.assert_awaited_once_with(FRIEND.id, "✅ Owner выполнил(а): Бег")
 
         # Owner unchecks habit -> no second notification
         self.tg.send_message.reset_mock()
-        await self.query(f"t:{hid}:{d}", user=OWNER)
+        await self.click(f"t:{hid}:{d}", user=OWNER)
         self.tg.send_message.assert_not_awaited()
 
     def test_low_battery_alert(self):

@@ -1,5 +1,6 @@
-"""Dedication bot: goals -> habits -> interactive Telegram widget + evening reminder."""
+"""Dedication bot: goals -> habits -> interactive in-bubble Telegram UI + evening reminder."""
 import asyncio
+import html
 import json
 import logging
 import os
@@ -13,7 +14,15 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import ForceReply, Message, WidgetQuery
+from aiogram.types import (
+    CallbackQuery,
+    ForceReply,
+    InlineKeyboardButton as Btn,
+    InlineKeyboardMarkup,
+    InputRichMessage,
+    Message,
+    WidgetQuery,
+)
 
 import db
 
@@ -37,7 +46,12 @@ ADMIN_ID = USERS[0]
 USER_IDS = set(USERS)
 TZ = ZoneInfo(os.environ.get("BOT_TZ", "Asia/Baku"))
 REMIND_AT = time.fromisoformat(os.environ.get("REMIND_AT", "21:00"))
+# Telegram currently blocks sendWidget for non-allowlisted production bots (INPUT_MEDIA_WIDGET_NOT_ALLOWED).
+# Default to Bot API 10.3 RichMessage in-bubble UI, with automatic fallback to styled InlineKeyboard.
+UI_MODE = os.environ.get("UI_MODE", "rich")
 
+DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+TABS = [("today", "Сегодня"), ("goals", "Цели"), ("archive", "Архив")]
 WIDGET_HTML = (ROOT / "widget.html").read_text(encoding="utf-8")
 CAPTION = "Дисциплина • цели и привычки прямо в этом сообщении"
 HELP = (
@@ -54,6 +68,7 @@ conn = db.connect(os.environ.get("DB_PATH") or ROOT / "dedication.db")
 dp = Dispatcher()
 # The bot is publicly reachable: ignore everyone except allowed users.
 dp.message.filter(F.from_user.id.in_(USER_IDS))
+dp.callback_query.filter(F.from_user.id.in_(USER_IDS))
 dp.widget_query.filter(F.from_user.id.in_(USER_IDS))
 
 
@@ -66,12 +81,178 @@ def today():
     return datetime.now(TZ).date()
 
 
-def jdump(obj):
+def esc(s: str) -> str:
+    return html.escape(str(s), quote=True)
+
+
+def jdump(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
 
-def cut(text: str, limit: int):
+def cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def days_str(days: int) -> str:
+    return "каждый день" if days == 127 else " ".join(d for i, d in enumerate(DAYS) if days >> i & 1)
+
+
+def pbar(done: int, total: int, width: int = 10) -> str:
+    filled = round(done * width / total) if total else 0
+    return "▰" * filled + "▱" * (width - filled)
+
+
+def rbtn(text: str, data: str | None = None, style: str | None = None) -> str:
+    st = f' style="{style}"' if style else ""
+    if data is None:
+        return f'<tg-button type="disabled"{st}>{esc(text)}</tg-button>'
+    return f'<tg-button type="callback_data"{st} data="{esc(data)}">{esc(text)}</tg-button>'
+
+
+def rrow(*btns: str) -> str:
+    return f"<tg-button-row>{''.join(btns)}</tg-button-row>"
+
+
+def ibtn(text: str, data: str | None = None, style: str | None = None) -> Btn:
+    istyle = style if style in ("primary", "success", "danger") else None
+    return Btn(text=text, callback_data=data or "noop", style=istyle)
+
+
+def render_panel(
+    user_id: int,
+    day: date,
+    view: str = "today",
+    edit_hid: int = 0,
+    edit_mask: int | None = None,
+    arch_sel: str = "",
+    footer: str = CAPTION,
+) -> tuple[InputRichMessage, str, InlineKeyboardMarkup]:
+    d = day.isoformat()
+    goals = db.goals(conn, user_id)
+    today_map = {hid: done for hid, _, done in db.today_habits(conn, user_id, day)}
+
+    rich_parts = [rrow(*(rbtn(lbl, f"v:{k}:{d}", "primary" if view == k else None) for k, lbl in TABS))]
+    kb_rows = [[ibtn(lbl, f"v:{k}:{d}", "primary" if view == k else None) for k, lbl in TABS]]
+    text_lines = []
+
+    def add_quote(lines: list[str]):
+        rich_parts.append(f"<blockquote>{'<br>'.join(lines)}</blockquote>")
+        text_lines.append(f"<blockquote>{chr(10).join(lines)}</blockquote>")
+
+    def add_btn_row(specs: list[tuple[str, str | None, str | None]]):
+        rich_parts.append(rrow(*(rbtn(t, cb, st) for t, cb, st in specs)))
+        kb_rows.append([ibtn(t, cb, st) for t, cb, st in specs])
+
+    if view == "goals" and edit_hid:
+        h = db.get_habit(conn, edit_hid)
+        goal = next((g for g in goals if h and g["id"] == h["goal_id"]), None)
+        if h and goal:
+            mask = h["days"] if edit_mask is None else edit_mask
+            add_quote([f"<b>«{esc(h['title'])}»</b>", f"Цель: <b>{esc(goal['title'])}</b> • выбери дни недели"])
+            add_btn_row([
+                (name, f"em:{edit_hid}:{mask ^ (1 << i)}:{d}", "primary" if (mask >> i) & 1 else None)
+                for i, name in enumerate(DAYS)
+            ])
+            add_btn_row([
+                (lbl, f"em:{edit_hid}:{pm}:{d}", "primary" if mask == pm else None)
+                for lbl, pm in (("Все дни", 127), ("Будни", 31), ("Выходные", 96))
+            ])
+            add_btn_row([("← Назад", f"v:goals:{d}", None), ("✓ Сохранить", f"ds:{edit_hid}:{mask}:{d}", "success")])
+            rich_parts.append(f"<footer>{esc(footer)}</footer>")
+            return (
+                InputRichMessage(html="".join(rich_parts), skip_entity_detection=True),
+                "\n\n".join(text_lines),
+                InlineKeyboardMarkup(inline_keyboard=kb_rows),
+            )
+
+    if view == "today":
+        groups = []
+        total = done = 0
+        for g in goals:
+            due = []
+            for h in db.habits(conn, g["id"]):
+                if h["id"] in today_map:
+                    is_done = today_map[h["id"]]
+                    total += 1
+                    done += int(is_done)
+                    wd, wt = db.week_rate(conn, h["id"], day)
+                    due.append((h["id"], h["title"], is_done, wd, wt))
+            if due:
+                groups.append((g["title"], due))
+
+        if total and done == total:
+            add_quote([
+                f"<b>🔥 Всё сделано!</b> • {day:%d.%m}",
+                f"Выполнено <b>{done} из {total}</b> • <b>100%</b>",
+                f"<code>{pbar(done, total)}</code>",
+            ])
+        elif total:
+            pct = round(done * 100 / total)
+            add_quote([
+                f"<b>⚡ План на {day:%d.%m}</b>",
+                f"Выполнено <b>{done} из {total}</b> • <b>{pct}%</b>",
+                f"<code>{pbar(done, total)}</code>",
+            ])
+        else:
+            sub = "По расписанию задач нет" if goals else "Создай первую цель и привычку"
+            add_quote([f"<b>⚡ На сегодня пусто</b> • {day:%d.%m}", sub])
+
+        for gtitle, due in groups:
+            rich_parts.append(f"<h5>🎯 {esc(gtitle.upper())}</h5>")
+            text_lines.append(f"<b>🎯 {esc(gtitle)}</b>")
+            for hid, htitle, is_done, wd, wt in due:
+                stat = f"  •  {wd}/{wt}" if wt else ""
+                lbl = f"{'✓' if is_done else '○'} {cut(htitle, 34)}{stat}"
+                add_btn_row([(lbl, f"t:{hid}:{d}", "success" if is_done else None)])
+
+        if not total:
+            if goals:
+                add_btn_row([("Открыть цели →", f"v:goals:{d}", "primary")])
+            else:
+                add_btn_row([("+ Создать первую цель", "ng", "primary")])
+
+    elif view == "goals":
+        if not goals:
+            add_quote(["<b>🎯 Целей пока нет</b>", "Добавь первую цель, а к ней — привычки."])
+        else:
+            add_quote(["<b>🎯 Цели и прогресс за 7 дней</b>", "Нажми на привычку, чтобы изменить дни недели."])
+            for g in goals:
+                rich_parts.append(f"<h5>🎯 {esc(g['title'].upper())}</h5>")
+                hs = db.habits(conn, g["id"])
+                lines = [f"<b>🎯 {esc(g['title'])}</b>"]
+                for h in hs:
+                    wd, wt = db.week_rate(conn, h["id"], day)
+                    pct = f"{wd * 100 // wt}%" if wt else "—"
+                    sched = days_str(h["days"])
+                    lines.append(f"  • {esc(h['title'])} ({sched}) — {wd}/{wt}, {pct}")
+                    add_btn_row([(f"• {cut(h['title'], 24)} · {sched} · {wd}/{wt} ({pct})", f"eh:{h['id']}:{d}", None)])
+                text_lines.append("\n".join(lines))
+                add_btn_row([(f"+ Привычка к «{cut(g['title'], 20)}»", f"nh:{g['id']}", "link")])
+        rich_parts.append("<hr/>")
+        add_btn_row([("+ Новая цель", "ng", "primary")])
+
+    else:  # archive
+        if not goals:
+            add_quote(["<b>🗂 Архивировать нечего</b>", "Активных целей и привычек пока нет."])
+        else:
+            add_quote(["<b>🗂 Архив</b>", "Выбери цель или привычку — история отметок сохранится."])
+            for g in goals:
+                gk = f"g:{g['id']}"
+                add_btn_row([(f"🎯 {cut(g['title'], 34)} (целиком)", f"as:{gk}:{d}", "danger" if arch_sel == gk else None)])
+                for h in db.habits(conn, g["id"]):
+                    hk = f"h:{h['id']}"
+                    add_btn_row([(f"   • {cut(h['title'], 36)}", f"as:{hk}:{d}", "danger" if arch_sel == hk else None)])
+            if arch_sel:
+                add_btn_row([("Убрать в архив", f"ac:{arch_sel}:{d}", "danger")])
+            else:
+                add_btn_row([("Выбери элемент выше", None, None)])
+
+    rich_parts.append(f"<footer>{esc(footer)}</footer>")
+    return (
+        InputRichMessage(html="".join(rich_parts), skip_entity_detection=True),
+        "\n\n".join(text_lines),
+        InlineKeyboardMarkup(inline_keyboard=kb_rows),
+    )
 
 
 def widget_state(user_id: int, day: date, view: str = "today", edit_hid: int = 0) -> str:
@@ -102,23 +283,88 @@ def widget_state(user_id: int, day: date, view: str = "today", edit_hid: int = 0
     return payload
 
 
-async def send_panel(bot: Bot, chat_id: int, user_id: int, view: str = "today", edit_hid: int = 0, day: date | None = None, caption: str = CAPTION):
+async def send_panel(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    view: str = "today",
+    edit_hid: int = 0,
+    day: date | None = None,
+    caption: str = CAPTION,
+):
+    global UI_MODE
     d = day or today()
-    await bot.send_widget(
-        chat_id=chat_id,
-        html=WIDGET_HTML,
-        chat_data=widget_state(user_id, d, view, edit_hid),
-        caption=caption,
-        allow_queries=True,
-    )
+    if UI_MODE == "widget":
+        try:
+            return await bot.send_widget(
+                chat_id=chat_id,
+                html=WIDGET_HTML,
+                chat_data=widget_state(user_id, d, view, edit_hid),
+                caption=caption,
+                allow_queries=True,
+            )
+        except TelegramBadRequest as e:
+            logging.warning("sendWidget unavailable (%s); falling back to RichMessage UI", e)
+            UI_MODE = "rich"
+
+    rich_msg, plain_html, kb = render_panel(user_id, d, view, edit_hid=edit_hid, footer=caption)
+    if UI_MODE == "rich":
+        try:
+            return await bot.send_rich_message(chat_id=chat_id, rich_message=rich_msg)
+        except TelegramBadRequest as e:
+            logging.warning("sendRichMessage unavailable (%s); falling back to InlineKeyboard UI", e)
+            UI_MODE = "inline"
+
+    return await bot.send_message(chat_id=chat_id, text=plain_html, parse_mode="HTML", reply_markup=kb)
 
 
-async def refresh_widget(bot: Bot, chat_id: int, message_id: int, data: str):
+async def edit_panel(
+    bot: Bot,
+    chat_id: int,
+    message_id: int,
+    user_id: int,
+    day: date,
+    view: str = "today",
+    edit_hid: int = 0,
+    edit_mask: int | None = None,
+    arch_sel: str = "",
+    prefer_rich: bool | None = None,
+):
+    global UI_MODE
+    if UI_MODE == "widget" and prefer_rich is None:
+        try:
+            return await bot.edit_message_widget_data(
+                chat_id=chat_id,
+                message_id=message_id,
+                chat_data=widget_state(user_id, day, view, edit_hid),
+            )
+        except TelegramBadRequest as e:
+            if "message is not modified" in str(e).lower():
+                return
+
+    rich_msg, plain_html, kb = render_panel(user_id, day, view, edit_hid=edit_hid, edit_mask=edit_mask, arch_sel=arch_sel)
+    use_rich = UI_MODE == "rich" if prefer_rich is None else prefer_rich
+    if use_rich:
+        try:
+            return await bot.edit_message_text(chat_id=chat_id, message_id=message_id, rich_message=rich_msg)
+        except TelegramBadRequest as e:
+            if "message is not modified" in str(e).lower():
+                return
+            logging.warning("editMessageText(rich_message) failed (%s); trying HTML+InlineKeyboard", e)
+
     try:
-        await bot.edit_message_widget_data(chat_id=chat_id, message_id=message_id, chat_data=data)
+        await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=plain_html, parse_mode="HTML", reply_markup=kb)
     except TelegramBadRequest as e:
         if "message is not modified" not in str(e).lower():
             raise
+
+
+async def notify_friends(bot: Bot, actor_id: int, actor_name: str, habit_title: str):
+    for other in USER_IDS - {actor_id}:
+        try:
+            await bot.send_message(other, f"✅ {actor_name} выполнил(а): {habit_title}")
+        except Exception:
+            logging.exception("Notify failed for %s", other)
 
 
 @dp.message(Command("help"))
@@ -178,7 +424,7 @@ async def goal_title(m: Message, state: FSMContext, bot: Bot):
     db.add_goal(conn, m.from_user.id, m.text.strip())
     if prev:
         try:
-            await refresh_widget(bot, *prev, widget_state(m.from_user.id, today(), "goals"))
+            await edit_panel(bot, *prev, m.from_user.id, today(), "goals")
         except Exception:
             pass
     await send_panel(bot, m.chat.id, m.from_user.id, "goals")
@@ -193,10 +439,124 @@ async def habit_title(m: Message, state: FSMContext, bot: Bot):
     hid = db.add_habit(conn, data["goal_id"], m.text.strip(), today())
     if data.get("msg"):
         try:
-            await refresh_widget(bot, *data["msg"], widget_state(m.from_user.id, today(), "goals"))
+            await edit_panel(bot, *data["msg"], m.from_user.id, today(), "goals")
         except Exception:
             pass
     await send_panel(bot, m.chat.id, m.from_user.id, "goals", edit_hid=hid)
+
+
+@dp.callback_query()
+async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    uid = cb.from_user.id
+    raw = cb.data or ""
+    if raw == "noop":
+        return await cb.answer("Выбери элемент выше")
+
+    msg = cb.message
+    msg_ref = (msg.chat.id, msg.message_id) if msg else None
+    is_rich = bool(msg and getattr(msg, "rich_message", None) is not None) or (
+        UI_MODE == "rich" and bool(msg and getattr(msg, "reply_markup", None) is None)
+    )
+    parts = raw.split(":")
+    kind = parts[0]
+
+    try:
+        if kind == "v" and len(parts) == 3 and parts[1] in ("today", "goals", "archive"):
+            if msg_ref:
+                await edit_panel(bot, *msg_ref, uid, date.fromisoformat(parts[2]), parts[1], prefer_rich=is_rich)
+            return await cb.answer()
+
+        if kind == "ng":
+            await state.set_state(Form.goal)
+            await state.update_data(msg=msg_ref)
+            await bot.send_message(uid, "✏️ Название новой цели:", reply_markup=ForceReply(input_field_placeholder="Например: Спорт"))
+            return await cb.answer()
+
+        if kind == "nh" and len(parts) == 2:
+            gid = int(parts[1])
+            goal = next((g for g in db.goals(conn, uid) if g["id"] == gid), None)
+            if not goal:
+                return await cb.answer("Это не твоя цель")
+            await state.set_state(Form.habit)
+            await state.update_data(goal_id=gid, msg=msg_ref)
+            await bot.send_message(
+                uid,
+                f"✏️ Название привычки для «{goal['title']}»:",
+                reply_markup=ForceReply(input_field_placeholder="Например: Бег"),
+            )
+            return await cb.answer()
+
+        if kind == "t" and len(parts) == 3:
+            hid, day = int(parts[1]), date.fromisoformat(parts[2])
+            h = db.get_habit(conn, hid)
+            if not h or h["user_id"] != uid:
+                return await cb.answer("Это не твоя задача")
+            done = db.toggle_checkin(conn, hid, day)
+            if msg_ref:
+                await edit_panel(bot, *msg_ref, uid, day, "today", prefer_rich=is_rich)
+            await cb.answer("Выполнено! 🔥" if done else "Снято")
+            if done:
+                await notify_friends(bot, uid, cb.from_user.first_name, h["title"])
+            return
+
+        if kind == "eh" and len(parts) == 3:
+            hid, day = int(parts[1]), date.fromisoformat(parts[2])
+            h = db.get_habit(conn, hid)
+            if not h or h["user_id"] != uid:
+                return await cb.answer("Это не твоя привычка")
+            if msg_ref:
+                await edit_panel(bot, *msg_ref, uid, day, "goals", edit_hid=hid, prefer_rich=is_rich)
+            return await cb.answer()
+
+        if kind == "em" and len(parts) == 4:
+            hid, mask, day = int(parts[1]), int(parts[2]), date.fromisoformat(parts[3])
+            h = db.get_habit(conn, hid)
+            if not h or h["user_id"] != uid:
+                return await cb.answer("Это не твоя привычка")
+            if not 1 <= mask <= 127:
+                return await cb.answer("Нужен хотя бы один день")
+            if msg_ref:
+                await edit_panel(bot, *msg_ref, uid, day, "goals", edit_hid=hid, edit_mask=mask, prefer_rich=is_rich)
+            return await cb.answer()
+
+        if kind == "ds" and len(parts) == 4:
+            hid, mask, day = int(parts[1]), int(parts[2]), date.fromisoformat(parts[3])
+            h = db.get_habit(conn, hid)
+            if not h or h["user_id"] != uid:
+                return await cb.answer("Это не твоя привычка")
+            if not db.set_days(conn, hid, mask):
+                return await cb.answer("Нужен хотя бы один день")
+            if msg_ref:
+                await edit_panel(bot, *msg_ref, uid, day, "goals", prefer_rich=is_rich)
+            return await cb.answer("Расписание сохранено ✓")
+
+        if kind == "as" and len(parts) == 4 and parts[1] in ("g", "h"):
+            sel, day = f"{parts[1]}:{int(parts[2])}", date.fromisoformat(parts[3])
+            if msg_ref:
+                await edit_panel(bot, *msg_ref, uid, day, "archive", arch_sel=sel, prefer_rich=is_rich)
+            return await cb.answer()
+
+        if kind in ("ag", "ah") and len(parts) == 2:
+            # Backward-compatible support for any older archive buttons in chat history.
+            ok = (db.archive_goal if kind == "ag" else db.archive_habit)(conn, uid, int(parts[1]))
+            if not ok:
+                return await cb.answer("Это не твоя задача")
+            if msg_ref:
+                await edit_panel(bot, *msg_ref, uid, today(), "archive", prefer_rich=is_rich)
+            return await cb.answer("Убрано в архив")
+
+        if kind == "ac" and len(parts) == 4 and parts[1] in ("g", "h"):
+            target_kind, item_id, day = parts[1], int(parts[2]), date.fromisoformat(parts[3])
+            ok = (db.archive_goal if target_kind == "g" else db.archive_habit)(conn, uid, item_id)
+            if not ok:
+                return await cb.answer("Это не твоя задача")
+            if msg_ref:
+                await edit_panel(bot, *msg_ref, uid, day, "archive", prefer_rich=is_rich)
+            return await cb.answer("Убрано в архив ✓")
+    except ValueError:
+        pass
+
+    await cb.answer("Неверный запрос")
 
 
 @dp.widget_query()
@@ -205,6 +565,14 @@ async def on_widget(wq: WidgetQuery, state: FSMContext, bot: Bot):
     msg_ref = (wq.chat.id, wq.message_id) if wq.chat and wq.message_id else None
     parts = (wq.data or "").split(":")
     kind = parts[0]
+
+    async def push(data: str):
+        if msg_ref:
+            try:
+                await bot.edit_message_widget_data(chat_id=msg_ref[0], message_id=msg_ref[1], chat_data=data)
+            except TelegramBadRequest as e:
+                if "message is not modified" not in str(e).lower():
+                    raise
 
     try:
         if kind == "ng":
@@ -234,15 +602,10 @@ async def on_widget(wq: WidgetQuery, state: FSMContext, bot: Bot):
                 return await wq.answer(jdump({"err": "Это не твоя задача"}))
             done = db.toggle_checkin(conn, hid, day)
             new_data = widget_state(uid, day, "today")
-            if msg_ref:
-                await refresh_widget(bot, *msg_ref, new_data)
+            await push(new_data)
             await wq.answer(new_data)
             if done:
-                for other in USER_IDS - {uid}:
-                    try:
-                        await bot.send_message(other, f"✅ {wq.from_user.first_name} выполнил(а): {h['title']}")
-                    except Exception:
-                        logging.exception("Notify failed for %s", other)
+                await notify_friends(bot, uid, wq.from_user.first_name, h["title"])
             return
 
         if kind == "d" and len(parts) == 3:
@@ -253,8 +616,7 @@ async def on_widget(wq: WidgetQuery, state: FSMContext, bot: Bot):
             if not db.set_days(conn, hid, mask):
                 return await wq.answer(jdump({"err": "Нужен хотя бы 1 день"}))
             new_data = widget_state(uid, today(), "goals")
-            if msg_ref:
-                await refresh_widget(bot, *msg_ref, new_data)
+            await push(new_data)
             return await wq.answer(new_data)
 
         if kind in ("ag", "ah") and len(parts) == 2:
@@ -262,8 +624,7 @@ async def on_widget(wq: WidgetQuery, state: FSMContext, bot: Bot):
             if not ok:
                 return await wq.answer(jdump({"err": "Это не твоя задача"}))
             new_data = widget_state(uid, today(), "archive")
-            if msg_ref:
-                await refresh_widget(bot, *msg_ref, new_data)
+            await push(new_data)
             return await wq.answer(new_data)
     except ValueError:
         pass
