@@ -79,14 +79,17 @@ def archive_habit(conn, user_id, habit_id):
         ).rowcount > 0
 
 
-def toggle_day(conn, habit_id, weekday):
-    """Flip one weekday in the schedule. Refuses to leave a habit with no days."""
-    days = get_habit(conn, habit_id)["days"] ^ (1 << weekday)
-    if not days:
+def set_days(conn, habit_id, days: int):
+    """Set full weekday bitmask (1..127). Refuses empty or out-of-range masks."""
+    if not 1 <= days <= 127:
         return False
     with conn:
-        conn.execute("UPDATE habit SET days = ? WHERE id = ?", (days, habit_id))
-    return True
+        return conn.execute("UPDATE habit SET days = ? WHERE id = ?", (days, habit_id)).rowcount > 0
+
+
+def toggle_day(conn, habit_id, weekday):
+    """Flip one weekday in the schedule. Refuses to leave a habit with no days."""
+    return set_days(conn, habit_id, get_habit(conn, habit_id)["days"] ^ (1 << weekday))
 
 
 def today_habits(conn, user_id, day: date):

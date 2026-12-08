@@ -1,5 +1,6 @@
 import os
 import unittest
+import zlib
 from datetime import date, datetime
 from unittest.mock import AsyncMock
 
@@ -9,7 +10,7 @@ os.environ.setdefault("DB_PATH", ":memory:")
 
 import bot
 import db
-from aiogram.types import CallbackQuery, Chat, Message, Update, User
+from aiogram.types import Chat, Message, Update, User, WidgetQuery, WidgetQueryTypeData
 
 MON = date(2026, 11, 23)  # a Monday
 TUE = date(2026, 11, 24)
@@ -42,6 +43,12 @@ class DbTest(unittest.TestCase):
         self.assertFalse(db.toggle_day(self.conn, self.habit, 0))
         self.assertEqual(db.get_habit(self.conn, self.habit)["days"], 1)
 
+    def test_set_days_validates_range(self):
+        self.assertFalse(db.set_days(self.conn, self.habit, 0))
+        self.assertFalse(db.set_days(self.conn, self.habit, 128))
+        self.assertTrue(db.set_days(self.conn, self.habit, 31))
+        self.assertEqual(db.get_habit(self.conn, self.habit)["days"], 31)
+
     def test_archived_goal_hides_habits(self):
         db.archive_goal(self.conn, OWNER.id, self.goal)
         self.assertEqual(db.today_habits(self.conn, OWNER.id, MON), [])
@@ -70,44 +77,69 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
 
     async def send(self, text, user=OWNER):
         self.seq += 1
-        msg = Message(message_id=self.seq, date=datetime.now(), chat=CHAT, from_user=user, text=text)
+        chat = Chat(id=user.id, type="private")
+        msg = Message(message_id=self.seq, date=datetime.now(), chat=chat, from_user=user, text=text)
         await bot.dp.feed_update(self.tg, Update(update_id=self.seq, message=msg))
 
-    async def click(self, data, user=OWNER):
+    async def query(self, data, user=OWNER, message_id=1):
         self.seq += 1
-        msg = Message(message_id=self.seq, date=datetime.now(), chat=CHAT, from_user=user, text="...")
-        cb = CallbackQuery(id=str(self.seq), from_user=user, chat_instance="1", message=msg, data=data)
-        await bot.dp.feed_update(self.tg, Update(update_id=self.seq, callback_query=cb))
+        chat = Chat(id=user.id, type="private")
+        wq = WidgetQuery(
+            id=str(self.seq),
+            from_user=user,
+            chat_instance="1",
+            type=WidgetQueryTypeData(),
+            data=data,
+            chat=chat,
+            message_id=message_id,
+        )
+        await bot.dp.feed_update(self.tg, Update(update_id=self.seq, widget_query=wq))
+
+    def test_widget_bundle_and_state_limits(self):
+        raw = bot.WIDGET_HTML.encode("utf-8")
+        self.assertLessEqual(len(raw), 32768)
+        self.assertLessEqual(len(zlib.compress(raw, 9)), 4096)
+
+        for i in range(12):
+            gid = db.add_goal(bot.conn, OWNER.id, f"Очень длинная цель дисциплины номер {i}")
+            for j in range(3):
+                db.add_habit(bot.conn, gid, f"Ежедневная полезная привычка номер {i}-{j}", MON)
+        state_bytes = bot.widget_state(OWNER.id, MON).encode("utf-8")
+        self.assertLessEqual(len(state_bytes), 1024)
 
     async def test_full_flow_and_owner_filter(self):
-        # Stranger is ignored
+        # Stranger is ignored on both messages and widget queries
         await self.send("/goal Secret", user=STRANGER)
+        await self.query("ng", user=STRANGER)
         self.assertEqual(db.goals(bot.conn, STRANGER.id), [])
 
-        # Owner creates goal -> habit via FSM -> schedule -> checkin -> goals -> archive
-        await self.send("/goal Спорт")
-        self.assertEqual(len(db.goals(bot.conn, OWNER.id)), 1)
-        gid = db.goals(bot.conn, OWNER.id)[0]["id"]
+        # Owner creates goal from widget -> habit via widget -> schedule -> checkin -> tabs -> archive
+        await self.send("/start")
+        self.tg.send_widget.assert_awaited()
 
-        await self.send("/habit")
-        await self.click(f"g:{gid}")
+        await self.query("ng")
+        await self.send("Спорт")
+        goals = db.goals(bot.conn, OWNER.id)
+        self.assertEqual(len(goals), 1)
+        gid = goals[0]["id"]
+
+        await self.query(f"nh:{gid}")
         await self.send("Бег")
         habits = db.habits(bot.conn, gid)
         self.assertEqual(len(habits), 1)
         hid = habits[0]["id"]
 
-        await self.click(f"d:{hid}:0")
-        self.assertEqual(db.get_habit(bot.conn, hid)["days"], 126)
-        await self.click("ok")
+        await self.query(f"d:{hid}:31")
+        self.assertEqual(db.get_habit(bot.conn, hid)["days"], 31)
 
         d = bot.today().isoformat()
         await self.send("/today")
-        await self.click(f"t:{hid}:{d}")
+        await self.query(f"t:{hid}:{d}")
         self.assertEqual(db.week_rate(bot.conn, hid, bot.today())[0], 1)
 
         await self.send("/goals")
         await self.send("/archive")
-        await self.click(f"ah:{hid}")
+        await self.query(f"ah:{hid}")
         self.assertEqual(db.habits(bot.conn, gid), [])
 
     async def test_friend_notified_on_completion_only(self):
@@ -116,17 +148,17 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         d = bot.today().isoformat()
 
         # Friend cannot toggle owner's habit
-        await self.click(f"t:{hid}:{d}", user=FRIEND)
+        await self.query(f"t:{hid}:{d}", user=FRIEND)
         self.assertEqual(db.week_rate(bot.conn, hid, bot.today())[0], 0)
         self.tg.send_message.assert_not_awaited()
 
         # Owner completes habit -> friend gets notified
-        await self.click(f"t:{hid}:{d}", user=OWNER)
+        await self.query(f"t:{hid}:{d}", user=OWNER)
         self.tg.send_message.assert_awaited_once_with(FRIEND.id, "✅ Owner выполнил(а): Бег")
 
         # Owner unchecks habit -> no second notification
         self.tg.send_message.reset_mock()
-        await self.click(f"t:{hid}:{d}", user=OWNER)
+        await self.query(f"t:{hid}:{d}", user=OWNER)
         self.tg.send_message.assert_not_awaited()
 
     def test_low_battery_alert(self):
