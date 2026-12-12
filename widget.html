@@ -24,10 +24,10 @@ button[disabled]{color:var(--h);pointer-events:none}
 .hero.done .hpct{color:#22c55e}
 .track,.gbar{height:5px;border-radius:3px;background:#8884;margin-top:9px;overflow:hidden}
 .gbar{height:3px;margin-top:5px}
-.fill{height:100%;background:var(--b);transition:width .2s}
+.fill{height:100%;background:var(--b)}
 .hero.done .fill{background:#22c55e}
 .sec,.pager{justify-content:space-between;margin:8px 2px 5px}
-.stitle{font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--h)}
+.stitle{font-size:11px;font-weight:700;text-transform:uppercase;color:var(--h)}
 .mini,.pgb{font-size:11px;font-weight:600;padding:3px 8px;border-radius:6px;background:var(--s);flex-shrink:0}
 .mini,.chip.on{color:var(--b);background:#3390ec24}
 .item{width:100%;padding:9px 11px;margin-bottom:5px;border-radius:10px;background:var(--s);border:1.5px solid transparent}
@@ -92,7 +92,7 @@ if(hd)w.append(el('div','sec',null,el('span','stitle',hd)));
 w.append(b);rows.push(w);
 };
 (S.t||[]).forEach(([id,t,st,u],i)=>add('tt:'+id+':'+S.d,t,st,st?'':DUE[u],!i&&'⏳ До завтра',u>1?' sel':''));
-for(const[,gt,hs]of S.g)hs.filter((h)=>h[3]>=0).forEach(([hid,ht,,st,wd,wt],i)=>add('t:'+hid+':'+S.d,ht,st,wt?wd+'/'+wt:'',!i&&'🎯 '+gt));
+for(const[,gt,hs,dl]of S.g)hs.filter((h)=>h[3]>=0).forEach(([hid,ht,,st,wd,wt],i)=>add('t:'+hid+':'+S.d,ht,st,wt?wd+'/'+wt:'',!i&&'🎯 '+gt+(dl?' · '+dl:'')));
 const all=tot>0&&ok===tot,pct=tot?Math.round(ok*100/tot):0,
 hero=el('div','hero'+(all?' done':''),null,el('div','hrow',null,el('div','hico',all?'🔥':'⚡'),
 el('div','hmeta',null,el('div','htitle',all?'Всё сделано!':(tot?'План на '+S.l:'На сегодня пусто')),
@@ -115,8 +115,8 @@ editId=0;
 if(!S.g.length)box.append(el('div','empty','Целей пока нет'));
 else{
 const rows=[];
-for(const[gid,gt,hs]of S.g){
-const hd=el('div','sec',null,el('span','stitle','🎯 '+gt),bt('mini','+ Привычка',()=>req('nh:'+gid)));
+for(const[gid,gt,hs,dl]of S.g){
+const hd=el('div','sec',null,el('span','stitle','🎯 '+gt+(dl?' · '+dl:'')),bt('mini','📅',()=>req('gd:'+gid)),bt('mini','+ Привычка',()=>req('nh:'+gid)));
 if(!hs.length)rows.push(el('div',0,null,hd,el('div','isub','Нажми «+ Привычка»')));
 hs.forEach(([hid,ht,m,,wd,wt],i)=>{
 const pct=wt?Math.floor(wd*100/wt):0,w=el('div'),b=bt('item',null,()=>{editId=hid;mask=m;msg('');hap(0);draw()});
@@ -132,7 +132,7 @@ box.append(el('div','row',null,bt('cta',busy==='ng'?WAIT:'+ Новая цель'
 function vArch(box){
 const rows=[],mk=(k,t,s)=>{const b=bt('item'+(arch===k?' sel':''),null,()=>{arch=arch===k?'':k;hap(0);draw()});b.append(el('div','itxt',null,el('div','iname',t),el('div','isub',s)));rows.push(b)};
 for(const[id,t,st,u]of S.t||[])if(!st)mk('at:'+id,'⏳ '+t,DUE[u]);
-for(const[gid,gt,hs]of S.g){mk('ag:'+gid,'🎯 '+gt,'Со всеми привычками');for(const[hid,ht]of hs)mk('ah:'+hid,'• '+ht,gt)}
+for(const[gid,gt,hs,dl]of S.g){mk('ag:'+gid,'🎯 '+gt,(dl?dl+' • ':'')+'Со всеми привычками');for(const[hid,ht]of hs)mk('ah:'+hid,'• '+ht,gt)}
 if(!rows.length)return box.append(el('div','empty','Архивировать нечего'));
 pager(rows,box);
 box.append(bt('cta'+(arch?' red':''),!arch?'Выбери элемент':(busy===arch?WAIT:'Убрать в архив'),()=>req(arch,()=>{arch='';hap(2)}),!arch));

@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS goal (
     id       INTEGER PRIMARY KEY,
     user_id  INTEGER NOT NULL DEFAULT 0,
     title    TEXT    NOT NULL,
+    deadline TEXT,
     archived INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS habit (
@@ -42,12 +43,31 @@ def connect(path):
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(goal)")}
     if "user_id" not in cols:
         conn.execute("ALTER TABLE goal ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0")
+    if "deadline" not in cols:
+        conn.execute("ALTER TABLE goal ADD COLUMN deadline TEXT")
     return conn
 
 
-def add_goal(conn, user_id, title):
+def add_goal(conn, user_id, title, deadline: date | None = None):
+    dl = deadline.isoformat() if deadline else None
     with conn:
-        return conn.execute("INSERT INTO goal(user_id, title) VALUES (?, ?)", (user_id, title)).lastrowid
+        return conn.execute("INSERT INTO goal(user_id, title, deadline) VALUES (?, ?, ?)", (user_id, title, dl)).lastrowid
+
+
+def get_goal(conn, goal_id):
+    return conn.execute("SELECT * FROM goal WHERE id = ?", (goal_id,)).fetchone()
+
+
+def set_goal_deadline(conn, user_id, goal_id, deadline: date | None):
+    dl = deadline.isoformat() if deadline else None
+    with conn:
+        return (
+            conn.execute(
+                "UPDATE goal SET deadline = ? WHERE id = ? AND user_id = ? AND archived = 0",
+                (dl, goal_id, user_id),
+            ).rowcount
+            > 0
+        )
 
 
 def goals(conn, user_id):

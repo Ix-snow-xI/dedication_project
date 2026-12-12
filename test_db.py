@@ -90,6 +90,16 @@ class DbTest(unittest.TestCase):
         self.assertEqual(db.today_todos(self.conn, OWNER.id, WED), [])
         self.assertEqual(db.todos(self.conn, OWNER.id), [])
 
+    def test_goal_deadline_crud_and_isolation(self):
+        gid2 = db.add_goal(self.conn, OWNER.id, "Book", WED)
+        self.assertEqual(db.get_goal(self.conn, gid2)["deadline"], WED.isoformat())
+        self.assertIsNone(db.get_goal(self.conn, self.goal)["deadline"])
+        self.assertFalse(db.set_goal_deadline(self.conn, FRIEND.id, self.goal, TUE))
+        self.assertTrue(db.set_goal_deadline(self.conn, OWNER.id, self.goal, TUE))
+        self.assertEqual(db.get_goal(self.conn, self.goal)["deadline"], TUE.isoformat())
+        self.assertTrue(db.set_goal_deadline(self.conn, OWNER.id, self.goal, None))
+        self.assertIsNone(db.get_goal(self.conn, self.goal)["deadline"])
+
 
 class BotTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -258,6 +268,41 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.low_battery_alert({"percentage": 18, "plugged": "UNPLUGGED"}, True), (False, True))
         self.assertEqual(bot.low_battery_alert({"percentage": 15, "plugged": "PLUGGED_AC"}, True), (False, False))
         self.assertEqual(bot.low_battery_alert({"percentage": 20, "plugged": "UNPLUGGED"}, True), (False, False))
+
+    def test_parse_deadline_and_badge(self):
+        self.assertEqual(bot.parse_deadline("2026-12-31", MON), date(2026, 12, 31))
+        self.assertEqual(bot.parse_deadline("01.12.2026", MON), date(2026, 12, 1))
+        self.assertEqual(bot.parse_deadline("25.11", MON), date(2026, 11, 25))
+        self.assertEqual(bot.parse_deadline("01.01", MON), date(2027, 1, 1))
+        self.assertEqual(bot.parse_deadline("+7", MON), date(2026, 11, 30))
+        self.assertIsNone(bot.parse_deadline("bad", MON))
+        self.assertEqual(bot.deadline_badge(None, MON), ("", False))
+        self.assertEqual(bot.deadline_badge(MON.isoformat(), TUE), ("⚠️ просрочено (23.11)", True))
+        self.assertEqual(bot.deadline_badge(TUE.isoformat(), TUE), ("⏰ сегодня", False))
+        self.assertEqual(bot.deadline_badge(WED.isoformat(), MON), ("📅 до 25.11 (2 дн.)", False))
+
+    async def test_goal_deadline_flow_and_owner_filter(self):
+        gid = db.add_goal(bot.conn, OWNER.id, "Марафон")
+        d = bot.today().isoformat()
+
+        # Friend cannot set or clear owner's goal deadline
+        await self.click(f"sd:{gid}:{d}:{d}", user=FRIEND)
+        await self.query(f"sd:{gid}:{d}", user=FRIEND)
+        self.assertIsNone(db.get_goal(bot.conn, gid)["deadline"])
+
+        # Owner sets via callback preset, then custom date input, then clears via widget
+        await self.click(f"eg:{gid}:{d}")
+        await self.click(f"sd:{gid}:{d}:{d}")
+        self.assertEqual(db.get_goal(bot.conn, gid)["deadline"], d)
+
+        await self.click(f"gd:{gid}")
+        await self.send("bad-date")
+        self.assertEqual(db.get_goal(bot.conn, gid)["deadline"], d)
+        await self.send("2027-01-15")
+        self.assertEqual(db.get_goal(bot.conn, gid)["deadline"], "2027-01-15")
+
+        await self.query(f"sd:{gid}:none")
+        self.assertIsNone(db.get_goal(bot.conn, gid)["deadline"])
 
 
 if __name__ == "__main__":

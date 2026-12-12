@@ -75,8 +75,39 @@ dp.widget_query.filter(F.from_user.id.in_(USER_IDS))
 
 class Form(StatesGroup):
     goal = State()
+    goal_deadline = State()
     habit = State()
     todo = State()
+
+
+def parse_deadline(text: str, ref: date) -> date | None:
+    s = text.strip()
+    if s.startswith("+") and s[1:].isdigit():
+        days = int(s[1:])
+        return ref + timedelta(days=days) if 1 <= days <= 3650 else None
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            pass
+    try:
+        d = datetime.strptime(s, "%d.%m").date().replace(year=ref.year)
+        return d if d >= ref else d.replace(year=ref.year + 1)
+    except ValueError:
+        return None
+
+
+def deadline_badge(dl_str: str | None, day: date) -> tuple[str, bool]:
+    if not dl_str:
+        return "", False
+    dl = date.fromisoformat(dl_str)
+    diff = (dl - day).days
+    fmt = f"{dl:%d.%m}" if dl.year == day.year else f"{dl:%d.%m.%y}"
+    if diff < 0:
+        return f"⚠️ просрочено ({fmt})", True
+    if diff == 0:
+        return "⏰ сегодня", False
+    return f"📅 до {fmt} ({diff} дн.)", False
 
 
 def today():
@@ -126,6 +157,7 @@ def render_panel(
     view: str = "today",
     edit_hid: int = 0,
     edit_mask: int | None = None,
+    edit_gid: int = 0,
     arch_sel: str = "",
     footer: str = CAPTION,
 ) -> tuple[InputRichMessage, str, InlineKeyboardMarkup]:
@@ -167,6 +199,27 @@ def render_panel(
                 InlineKeyboardMarkup(inline_keyboard=kb_rows),
             )
 
+    if view == "goals" and edit_gid:
+        goal = next((g for g in goals if g["id"] == edit_gid), None)
+        if goal:
+            dl_txt, _ = deadline_badge(goal["deadline"], day)
+            add_quote([f"<b>🎯 {esc(goal['title'])}</b>", f"Дедлайн: <b>{esc(dl_txt) if dl_txt else 'не задан'}</b>"])
+            add_btn_row([
+                (f"+{n} дн.", f"sd:{edit_gid}:{(day + timedelta(days=n)).isoformat()}:{d}", None)
+                for n in (7, 14, 30)
+            ])
+            row = [("✏️ Своя дата", f"gd:{edit_gid}", "primary")]
+            if goal["deadline"]:
+                row.append(("✕ Убрать", f"sd:{edit_gid}:none:{d}", "danger"))
+            add_btn_row(row)
+            add_btn_row([("← Назад", f"v:goals:{d}", None)])
+            rich_parts.append(f"<footer>{esc(footer)}</footer>")
+            return (
+                InputRichMessage(html="".join(rich_parts), skip_entity_detection=True),
+                "\n\n".join(text_lines),
+                InlineKeyboardMarkup(inline_keyboard=kb_rows),
+            )
+
     if view == "today":
         today_todos = db.today_todos(conn, user_id, day)
         groups = []
@@ -182,7 +235,7 @@ def render_panel(
                     wd, wt = db.week_rate(conn, h["id"], day)
                     due.append((h["id"], h["title"], is_done, wd, wt))
             if due:
-                groups.append((g["title"], due))
+                groups.append((g["title"], g["deadline"], due))
 
         if total and done == total:
             add_quote([
@@ -215,9 +268,10 @@ def render_panel(
                     lbl, st = f"○ {cut(ttitle, 29)}  •  до завтра", None
                 add_btn_row([(lbl, f"tt:{tid}:{d}", st)])
 
-        for gtitle, due in groups:
-            rich_parts.append(f"<h5>🎯 {esc(gtitle.upper())}</h5>")
-            text_lines.append(f"<b>🎯 {esc(gtitle)}</b>")
+        for gtitle, g_dl, due in groups:
+            dl_txt, _ = deadline_badge(g_dl, day)
+            rich_parts.append(f"<h5>🎯 {esc(gtitle.upper())}{esc(f' · {dl_txt}' if dl_txt else '')}</h5>")
+            text_lines.append(f"<b>🎯 {esc(gtitle)}</b>{f' ({esc(dl_txt)})' if dl_txt else ''}")
             for hid, htitle, is_done, wd, wt in due:
                 stat = f"  •  {wd}/{wt}" if wt else ""
                 lbl = f"{'✓' if is_done else '○'} {cut(htitle, 34)}{stat}"
@@ -238,9 +292,10 @@ def render_panel(
         else:
             add_quote(["<b>🎯 Цели и прогресс за 7 дней</b>", "Нажми на привычку, чтобы изменить дни недели."])
             for g in goals:
+                dl_txt, overdue = deadline_badge(g["deadline"], day)
                 rich_parts.append(f"<h5>🎯 {esc(g['title'].upper())}</h5>")
                 hs = db.habits(conn, g["id"])
-                lines = [f"<b>🎯 {esc(g['title'])}</b>"]
+                lines = [f"<b>🎯 {esc(g['title'])}</b>{f' · {esc(dl_txt)}' if dl_txt else ''}"]
                 for h in hs:
                     wd, wt = db.week_rate(conn, h["id"], day)
                     pct = f"{wd * 100 // wt}%" if wt else "—"
@@ -248,7 +303,10 @@ def render_panel(
                     lines.append(f"  • {esc(h['title'])} ({sched}) — {wd}/{wt}, {pct}")
                     add_btn_row([(f"• {cut(h['title'], 24)} · {sched} · {wd}/{wt} ({pct})", f"eh:{h['id']}:{d}", None)])
                 text_lines.append("\n".join(lines))
-                add_btn_row([(f"+ Привычка к «{cut(g['title'], 20)}»", f"nh:{g['id']}", "link")])
+                add_btn_row([
+                    (f"+ Привычка к «{cut(g['title'], 16)}»", f"nh:{g['id']}", "link"),
+                    (dl_txt or "📅 Дедлайн", f"eg:{g['id']}:{d}", "danger" if overdue else None),
+                ])
         rich_parts.append("<hr/>")
         add_btn_row([("+ Новая цель", "ng", "primary"), ("+ До завтра", "nt", None)])
 
@@ -265,7 +323,9 @@ def render_panel(
                 add_btn_row([(f"⏳ {cut(t['title'], 30)} ({tag})", f"as:{tk}:{d}", "danger" if arch_sel == tk else None)])
             for g in goals:
                 gk = f"g:{g['id']}"
-                add_btn_row([(f"🎯 {cut(g['title'], 34)} (целиком)", f"as:{gk}:{d}", "danger" if arch_sel == gk else None)])
+                dl_txt, _ = deadline_badge(g["deadline"], day)
+                g_tag = f"{dl_txt} · целиком" if dl_txt else "целиком"
+                add_btn_row([(f"🎯 {cut(g['title'], 28)} ({g_tag})", f"as:{gk}:{d}", "danger" if arch_sel == gk else None)])
                 for h in db.habits(conn, g["id"]):
                     hk = f"h:{h['id']}"
                     add_btn_row([(f"   • {cut(h['title'], 36)}", f"as:{hk}:{d}", "danger" if arch_sel == hk else None)])
@@ -282,7 +342,7 @@ def render_panel(
     )
 
 
-def widget_state(user_id: int, day: date, view: str = "today", edit_hid: int = 0) -> str:
+def widget_state(user_id: int, day: date, view: str = "today", edit_hid: int = 0, edit_gid: int = 0) -> str:
     today_map = {hid: int(done) for hid, _, done in db.today_habits(conn, user_id, day)}
     raw_todos = [
         [tid, ttitle, int(is_done), 2 if due_d < day else int(due_d == day)]
@@ -296,14 +356,18 @@ def widget_state(user_id: int, day: date, view: str = "today", edit_hid: int = 0
                 [h["id"], h["title"], h["days"], today_map.get(h["id"], -1), *db.week_rate(conn, h["id"], day)]
                 for h in db.habits(conn, g["id"])
             ],
+            g["deadline"] and deadline_badge(g["deadline"], day)[0] or "",
         ]
         for g in db.goals(conn, user_id)
     ]
     # shortcut: Telegram caps widget chat_data at 1024 UTF-8 bytes; shorten titles/tail only if exceeded.
     for limit in (64, 22, 12):
         todos = [[tid, cut(tt, limit), st, u] for tid, tt, st, u in raw_todos]
-        goals = [[gid, cut(gt, limit), [[hid, cut(ht, limit), *rest] for hid, ht, *rest in hs]] for gid, gt, hs in raw_goals]
-        payload = jdump({"v": view, "d": day.isoformat(), "l": f"{day:%d.%m}", "e": edit_hid, "g": goals, "t": todos})
+        goals = [
+            [gid, cut(gt, limit), [[hid, cut(ht, limit), *rest] for hid, ht, *rest in hs], dl]
+            for gid, gt, hs, dl in raw_goals
+        ]
+        payload = jdump({"v": view, "d": day.isoformat(), "l": f"{day:%d.%m}", "e": edit_hid, "eg": edit_gid, "g": goals, "t": todos})
         if len(payload.encode("utf-8")) <= 1024:
             return payload
     while (goals or todos) and len(payload.encode("utf-8")) > 1024:
@@ -313,7 +377,7 @@ def widget_state(user_id: int, day: date, view: str = "today", edit_hid: int = 0
             goals.pop()
         else:
             todos.pop()
-        payload = jdump({"v": view, "d": day.isoformat(), "l": f"{day:%d.%m}", "e": edit_hid, "g": goals, "t": todos})
+        payload = jdump({"v": view, "d": day.isoformat(), "l": f"{day:%d.%m}", "e": edit_hid, "eg": edit_gid, "g": goals, "t": todos})
     return payload
 
 
@@ -323,6 +387,7 @@ async def send_panel(
     user_id: int,
     view: str = "today",
     edit_hid: int = 0,
+    edit_gid: int = 0,
     day: date | None = None,
     caption: str = CAPTION,
 ):
@@ -333,7 +398,7 @@ async def send_panel(
             return await bot.send_widget(
                 chat_id=chat_id,
                 html=WIDGET_HTML,
-                chat_data=widget_state(user_id, d, view, edit_hid),
+                chat_data=widget_state(user_id, d, view, edit_hid, edit_gid),
                 caption=caption,
                 allow_queries=True,
             )
@@ -341,7 +406,7 @@ async def send_panel(
             logging.warning("sendWidget unavailable (%s); falling back to RichMessage UI", e)
             UI_MODE = "rich"
 
-    rich_msg, plain_html, kb = render_panel(user_id, d, view, edit_hid=edit_hid, footer=caption)
+    rich_msg, plain_html, kb = render_panel(user_id, d, view, edit_hid=edit_hid, edit_gid=edit_gid, footer=caption)
     if UI_MODE == "rich":
         try:
             return await bot.send_rich_message(chat_id=chat_id, rich_message=rich_msg)
@@ -361,6 +426,7 @@ async def edit_panel(
     view: str = "today",
     edit_hid: int = 0,
     edit_mask: int | None = None,
+    edit_gid: int = 0,
     arch_sel: str = "",
     prefer_rich: bool | None = None,
 ):
@@ -370,13 +436,15 @@ async def edit_panel(
             return await bot.edit_message_widget_data(
                 chat_id=chat_id,
                 message_id=message_id,
-                chat_data=widget_state(user_id, day, view, edit_hid),
+                chat_data=widget_state(user_id, day, view, edit_hid, edit_gid),
             )
         except TelegramBadRequest as e:
             if "message is not modified" in str(e).lower():
                 return
 
-    rich_msg, plain_html, kb = render_panel(user_id, day, view, edit_hid=edit_hid, edit_mask=edit_mask, arch_sel=arch_sel)
+    rich_msg, plain_html, kb = render_panel(
+        user_id, day, view, edit_hid=edit_hid, edit_mask=edit_mask, edit_gid=edit_gid, arch_sel=arch_sel
+    )
     use_rich = UI_MODE == "rich" if prefer_rich is None else prefer_rich
     if use_rich:
         try:
@@ -437,8 +505,8 @@ async def goal_cmd(m: Message, command: CommandObject, state: FSMContext, bot: B
     if not title:
         await state.set_state(Form.goal)
         return await m.answer("✏️ Название новой цели:", reply_markup=ForceReply(input_field_placeholder="Например: Спорт"))
-    db.add_goal(conn, m.from_user.id, title)
-    await send_panel(bot, m.chat.id, m.from_user.id, "goals")
+    gid = db.add_goal(conn, m.from_user.id, title)
+    await send_panel(bot, m.chat.id, m.from_user.id, "goals", edit_gid=gid)
 
 
 @dp.message(Command("tomorrow"))
@@ -472,10 +540,29 @@ async def goal_title(m: Message, state: FSMContext, bot: Bot):
         return
     prev = (await state.get_data()).get("msg")
     await state.clear()
-    db.add_goal(conn, m.from_user.id, title)
+    gid = db.add_goal(conn, m.from_user.id, title)
     if prev:
         try:
             await edit_panel(bot, *prev, m.from_user.id, today(), "goals")
+        except Exception:
+            pass
+    await send_panel(bot, m.chat.id, m.from_user.id, "goals", edit_gid=gid)
+
+
+@dp.message(Form.goal_deadline, F.text, ~F.text.startswith("/"))
+async def goal_deadline_input(m: Message, state: FSMContext, bot: Bot):
+    txt = m.text.strip().lower()
+    clear = txt in ("нет", "-", "убрать", "none")
+    dl = None if clear else parse_deadline(txt, today())
+    if not clear and dl is None:
+        return await m.answer("Неверный формат даты. Введи ДД.ММ, ДД.ММ.ГГГГ, ГГГГ-ММ-ДД, +N или «нет» (или /cancel):")
+    data = await state.get_data()
+    await state.clear()
+    if not db.set_goal_deadline(conn, m.from_user.id, data["goal_id"], dl):
+        return await m.answer("Цель не найдена.")
+    if data.get("msg"):
+        try:
+            await edit_panel(bot, *data["msg"], m.from_user.id, today(), "goals")
         except Exception:
             pass
     await send_panel(bot, m.chat.id, m.from_user.id, "goals")
@@ -607,6 +694,38 @@ async def on_callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
                 await edit_panel(bot, *msg_ref, uid, day, "goals", prefer_rich=is_rich)
             return await cb.answer("Расписание сохранено ✓")
 
+        if kind == "eg" and len(parts) == 3:
+            gid, day = int(parts[1]), date.fromisoformat(parts[2])
+            goal = db.get_goal(conn, gid)
+            if not goal or goal["user_id"] != uid or goal["archived"]:
+                return await cb.answer("Это не твоя цель")
+            if msg_ref:
+                await edit_panel(bot, *msg_ref, uid, day, "goals", edit_gid=gid, prefer_rich=is_rich)
+            return await cb.answer()
+
+        if kind == "sd" and len(parts) == 4:
+            gid, raw_dl, day = int(parts[1]), parts[2], date.fromisoformat(parts[3])
+            dl = None if raw_dl == "none" else date.fromisoformat(raw_dl)
+            if not db.set_goal_deadline(conn, uid, gid, dl):
+                return await cb.answer("Это не твоя цель")
+            if msg_ref:
+                await edit_panel(bot, *msg_ref, uid, day, "goals", prefer_rich=is_rich)
+            return await cb.answer("Дедлайн сохранён ✓" if dl else "Дедлайн убран")
+
+        if kind == "gd" and len(parts) == 2:
+            gid = int(parts[1])
+            goal = db.get_goal(conn, gid)
+            if not goal or goal["user_id"] != uid or goal["archived"]:
+                return await cb.answer("Это не твоя цель")
+            await state.set_state(Form.goal_deadline)
+            await state.update_data(goal_id=gid, msg=msg_ref)
+            await bot.send_message(
+                uid,
+                f"📅 Дедлайн для «{goal['title']}» (ДД.ММ, ДД.ММ.ГГГГ или ГГГГ-ММ-ДД):",
+                reply_markup=ForceReply(input_field_placeholder="Например: 31.12 или +14"),
+            )
+            return await cb.answer()
+
         if kind == "as" and len(parts) == 4 and parts[1] in ("g", "h", "t"):
             sel, day = f"{parts[1]}:{int(parts[2])}", date.fromisoformat(parts[3])
             if msg_ref:
@@ -705,6 +824,29 @@ async def on_widget(wq: WidgetQuery, state: FSMContext, bot: Bot):
             new_data = widget_state(uid, today(), "goals")
             await push(new_data)
             return await wq.answer(new_data)
+
+        if kind == "sd" and len(parts) == 3:
+            gid, raw_dl = int(parts[1]), parts[2]
+            dl = None if raw_dl == "none" else date.fromisoformat(raw_dl)
+            if not db.set_goal_deadline(conn, uid, gid, dl):
+                return await wq.answer(jdump({"err": "Это не твоя цель"}))
+            new_data = widget_state(uid, today(), "goals")
+            await push(new_data)
+            return await wq.answer(new_data)
+
+        if kind == "gd" and len(parts) == 2:
+            gid = int(parts[1])
+            goal = db.get_goal(conn, gid)
+            if not goal or goal["user_id"] != uid or goal["archived"]:
+                return await wq.answer(jdump({"err": "Это не твоя цель"}))
+            await state.set_state(Form.goal_deadline)
+            await state.update_data(goal_id=gid, msg=msg_ref)
+            await bot.send_message(
+                uid,
+                f"📅 Дедлайн для «{goal['title']}» (ДД.ММ, ДД.ММ.ГГГГ или ГГГГ-ММ-ДД):",
+                reply_markup=ForceReply(input_field_placeholder="Например: 31.12 или +14"),
+            )
+            return await wq.answer(jdump({"msg": "Введи дату дедлайна в чат 👇"}))
 
         if kind in ("ag", "ah", "at") and len(parts) == 2:
             arch_fn = {"ag": db.archive_goal, "ah": db.archive_habit, "at": db.archive_todo}[kind]
